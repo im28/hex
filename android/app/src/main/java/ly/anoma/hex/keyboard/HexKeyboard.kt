@@ -43,6 +43,7 @@ import ly.anoma.hex.MainActivity
 import ly.anoma.hex.R
 import ly.anoma.hex.diagnostics.Diagnostics
 import ly.anoma.hex.speech.LOW_MEMORY_NOTE
+import ly.anoma.hex.speech.MAX_RECORDING_NOTE
 import ly.anoma.hex.speech.MIC_MUTED_NOTE
 import ly.anoma.hex.speech.LocalSpeech
 import ly.anoma.hex.speech.DictationFixStore
@@ -77,7 +78,7 @@ internal fun Context.speechNote(note: String?) = when (note) {
     "No speech heard" -> getString(R.string.keyboard_note_no_speech)
     MIC_MUTED_NOTE -> getString(R.string.keyboard_note_mic_muted)
     "Speech model unavailable" -> getString(R.string.keyboard_note_model)
-    "Stopped at 1 minute" -> getString(R.string.keyboard_note_minute)
+    MAX_RECORDING_NOTE -> getString(R.string.keyboard_note_minute)
     LOW_MEMORY_NOTE -> getString(R.string.keyboard_note_low_memory)
     else -> note
 }

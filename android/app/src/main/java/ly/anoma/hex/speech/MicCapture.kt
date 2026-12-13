@@ -173,6 +173,13 @@ internal class MicCapture(
         @Volatile var startSounded = false
         var stopSoundAt = 0L
         var failed = false
+        // Longer dictations: the pieces cut while recording (recorder thread) and, on the transcription thread, the raw
+        // text of each one decoded, the language and note the first decode with one gave, and whether a piece failed.
+        @Volatile var piecesCut = 0
+        val pieces = ArrayList<String>()
+        var pieceSpoken: DictationLanguage? = null
+        var pieceNote: String? = null
+        var pieceFailed = false
     }
     private val main = Handler(Looper.getMainLooper())
     private val recorder = Executors.newSingleThreadExecutor { Thread(it, "Hex dictation") }
@@ -231,6 +238,8 @@ internal class MicCapture(
             // Like the stop sound, only once the start sound has played.
             if (ticket.sounds && ticket.startSounded) DictationSounds.play(SoundCue.Cancel)
             ticket.cancelled = true
+            // A piece of this recording may be decoding already: it stops too.
+            decoding?.takeIf { it === ticket }?.let { recognizer.abort(it.job) }
             active = null
             publish(current())
         } else cancel(sound = true)
@@ -325,8 +334,38 @@ internal class MicCapture(
             if (inserted != 0L) ms(inserted) else null, spent.cpuMs, spent.timings, spent.ran, spent.threads, spent.choice)
     }
 
-    /** Recording stopped with audio to transcribe: queue it behind earlier dictations. [note] goes with its text. */
-    private fun transcribe(ticket: Ticket, pcm: ShortArray, count: Int, note: String?) = main.post {
+    /** Longer dictations: a piece cut while [ticket] still records, decoded now on the transcription thread (behind
+     * the model's load and earlier dictations), its raw text kept for [transcribe] to join. */
+    private fun transcribePiece(ticket: Ticket, piece: ShortArray) {
+        transcriber.execute {
+            decoding = ticket
+            try {
+                if (ticket.cancelled) return@execute
+                val heard = recognizer.decode(piece, piece.size, ticket.options, ticket.job)
+                if (ticket.cancelled) return@execute
+                collect(ticket, heard)
+            } catch (_: Throwable) {
+                ticket.pieceFailed = true
+            } finally {
+                decoding = null
+            }
+        }
+    }
+
+    /** A piece's result, on the transcription thread. */
+    private fun collect(ticket: Ticket, heard: Heard) {
+        val text = heard.text
+        if (text == null) { ticket.pieceFailed = true; return }
+        if (text.isNotBlank()) {
+            ticket.pieces += text
+            if (ticket.pieceSpoken == null) ticket.pieceSpoken = heard.spoken
+        }
+        if (ticket.pieceNote == null) ticket.pieceNote = heard.note
+    }
+
+    /** Recording stopped with audio to transcribe: queue it behind earlier dictations. [note] goes with its text.
+     * [pcm] is null when only pieces already decoding hold speech. */
+    private fun transcribe(ticket: Ticket, pcm: ShortArray?, count: Int, note: String?) = main.post {
         if (active === ticket) active = null
         if (ticket.cancelled) { publish(current()); return@post }
         queue.addLast(ticket)
@@ -336,15 +375,36 @@ internal class MicCapture(
             decoding = ticket
             try {
                 if (ticket.cancelled) return@execute
-                val heard = recognizer.decode(pcm, count, ticket.options, ticket.job)
+                if (ticket.piecesCut == 0 && pcm != null) {
+                    val heard = recognizer.decode(pcm, count, ticket.options, ticket.job)
+                    ticket.spent = recognizer.spent(ticket.job)
+                    if (ticket.cancelled) return@execute
+                    // Labs › Automatic listens for the language: formatted and inserted in the language it was written in.
+                    val options = heard.spoken?.let(ticket.options::writtenIn) ?: ticket.options
+                    when (val text = heard.text?.let { SpokenText.format(it, options) }) {
+                        null -> complete(ticket, "Couldn’t transcribe. Try again.", failed = true)
+                        "" -> complete(ticket, "No speech heard")
+                        else -> complete(ticket, dictationNote(note, heard.note), text, heard.text, options)
+                    }
+                    return@execute
+                }
+                // Longer dictations: the pieces before this one already decoded (this thread runs in order); the rest
+                // decodes now, and the whole dictation is formatted once, so lists and numbers see all of it.
+                if (pcm != null) {
+                    collect(ticket, recognizer.decode(pcm, count, ticket.options, ticket.job))
+                    if (ticket.cancelled) return@execute
+                }
                 ticket.spent = recognizer.spent(ticket.job)
-                if (ticket.cancelled) return@execute
-                // Labs › Automatic listens for the language: formatted and inserted in the language it was written in.
-                val options = heard.spoken?.let(ticket.options::writtenIn) ?: ticket.options
-                when (val text = heard.text?.let { SpokenText.format(it, options) }) {
-                    null -> complete(ticket, "Couldn’t transcribe. Try again.", failed = true)
-                    "" -> complete(ticket, "No speech heard")
-                    else -> complete(ticket, dictationNote(note, heard.note), text, heard.text, options)
+                val raw = joinPieces(ticket.pieces)
+                val options = ticket.pieceSpoken?.let(ticket.options::writtenIn) ?: ticket.options
+                val missed = if (ticket.pieceFailed) "Part of the dictation couldn’t be transcribed" else null
+                when {
+                    raw.isEmpty() && ticket.pieceFailed -> complete(ticket, "Couldn’t transcribe. Try again.", failed = true)
+                    raw.isEmpty() -> complete(ticket, "No speech heard")
+                    else -> when (val text = SpokenText.format(raw, options)) {
+                        "" -> complete(ticket, "No speech heard")
+                        else -> complete(ticket, missed ?: dictationNote(note, ticket.pieceNote), text, raw, options)
+                    }
                 }
             } catch (_: UnsatisfiedLinkError) {
                 complete(ticket, "Speech model unavailable", failed = true)
@@ -366,7 +426,10 @@ internal class MicCapture(
         val block = rate / 25
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         check(minBuffer > 0)
-        val pcm = ShortArray(rate * 60)
+        // Longer dictations: the buffer starts at a minute and doubles as needed, up to MAX_RECORDING_S.
+        val maxSamples = rate * MAX_RECORDING_S
+        var pcm = ShortArray(rate * 60)
+        val cutter = PieceCutter(rate)
         val audioManager = context.getSystemService(AudioManager::class.java)
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
             .setAudioAttributes(AudioAttributes.Builder()
@@ -426,7 +489,8 @@ internal class MicCapture(
                 }
             }
             var emptyReads = 0
-            while (!ticket.finish && !ticket.cancelled && !silenced && count < pcm.size) {
+            while (!ticket.finish && !ticket.cancelled && !silenced && count < maxSamples) {
+                if (count == pcm.size) pcm = pcm.copyOf(minOf(pcm.size * 2, maxSamples))
                 val n = record.read(pcm, count, minOf(block, pcm.size - count), AudioRecord.READ_BLOCKING)
                 if (n == 0) {
                     if (++emptyReads <= 10) continue
@@ -448,6 +512,17 @@ internal class MicCapture(
                 val rms = sqrt(energy / n) / 32768.0
                 if (rms > .004) voiced += n
                 edges.block(count, n, rms > .004)
+                // Longer dictations: a finished piece goes to the decoder now, while the person goes on speaking.
+                val pieceStart = cutter.start
+                val cut = cutter.block(count, n, rms, rms > .004)
+                if (cut > pieceStart) {
+                    ticket.piecesCut++
+                    if (cutter.cutVoice >= rate * PIECE_MIN_VOICE_MS / 1000) {
+                        val piece = ShortArray(maxOf(cut - pieceStart, rate + rate / 10))
+                        pcm.copyInto(piece, 0, pieceStart, cut)
+                        transcribePiece(ticket, piece)
+                    }
+                }
                 count += n
                 val end = ticket.end
                 if (end != null) {
@@ -494,12 +569,26 @@ internal class MicCapture(
             complete(ticket, "No speech heard")
             return
         }
+        val stopNote = if (count >= maxSamples) MAX_RECORDING_NOTE else null
+        if (ticket.piecesCut > 0) {
+            // Longer dictations: the pieces before cutter.start are decoding. What's after it is decoded at ✓, its speech
+            // and margins only; none at all when it holds no speech.
+            val from = cutter.start
+            val heard = cutter.voice >= rate * PIECE_MIN_VOICE_MS / 1000 && edges.last > from
+            if (!heard) { transcribe(ticket, null, 0, stopNote); return }
+            val until = minOf(count, edges.last + rate * SPEECH_TAIL_MS / 1000)
+            val tail = ShortArray(maxOf(until - from, rate + rate / 10))
+            pcm.copyInto(tail, 0, from, until)
+            ticket.kept = until - from
+            transcribe(ticket, tail, tail.size, stopNote)
+            return
+        }
         // Whisper hears the speech and its margins, at least 1.1 s (zeros after it, as before).
         val kept = span.last + 1 - span.first
         ticket.kept = kept
         val padded = maxOf(kept, rate + rate / 10)
         val trimmed = ShortArray(padded)
         pcm.copyInto(trimmed, 0, span.first, span.last + 1)
-        transcribe(ticket, trimmed, padded, if (count == pcm.size) "Stopped at 1 minute" else null)
+        transcribe(ticket, trimmed, padded, stopNote)
     }
 }

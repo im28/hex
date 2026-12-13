@@ -16,7 +16,7 @@
     <string name="keyboard_note_no_speech">Речь не услышана</string>
     <string name="keyboard_note_mic_muted">Телефон отключил микрофон. Проверьте режимы и доступ к микрофону</string>
     <string name="keyboard_note_model">Модель речи недоступна</string>
-    <string name="keyboard_note_minute">Остановлено на 1 минуте</string>
+    <string name="keyboard_note_minute">Остановлено на 10 минутах</string>
     <string name="keyboard_note_swipe">Непрерывный ввод пока недоступен для языка %1$s</string>
     <string name="keyboard_note_dismiss">Закрыть</string>
     <string name="keyboard_note_learned">«%1$s» добавлено в ваш словарь. Нажмите, чтобы удалить</string>

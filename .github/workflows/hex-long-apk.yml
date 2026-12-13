@@ -1,0 +1,65 @@
+name: Hex Long APK
+
+# This fork's own Android build: unit tests, then the `long` build type (dictations up to 10 minutes), signed with
+# the fork's key from secrets, uploaded as a workflow artifact.
+on:
+  push:
+    branches: [long-dictation]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hex-long-apk
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            android
+            resources/audio/sounds
+            tests/fixtures/hex-words
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Android NDK and CMake
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-36" > /dev/null
+      - name: Unit tests
+        run: ./gradlew --no-daemon :app:testDebugUnitTest
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.HEX_LONG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/hex-long.p12"
+            echo "HEX_LONG_STORE_FILE=$RUNNER_TEMP/hex-long.p12" >> "$GITHUB_ENV"
+          fi
+      - name: Build
+        env:
+          HEX_LONG_STORE_PASSWORD: ${{ secrets.HEX_LONG_STORE_PASSWORD }}
+          HEX_LONG_KEY_ALIAS: hex-long
+          HEX_LONG_KEY_PASSWORD: ${{ secrets.HEX_LONG_STORE_PASSWORD }}
+        run: ./gradlew --no-daemon :app:assembleLong
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hex-long-apk
+          path: android/app/build/outputs/apk/long/*.apk
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: test-reports
+          path: android/app/build/reports/tests
+          if-no-files-found: ignore

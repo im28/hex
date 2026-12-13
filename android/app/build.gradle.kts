@@ -127,6 +127,17 @@ android {
             keyAlias = upload.getProperty("keyAlias")
             keyPassword = upload.getProperty("keyPassword")
         }
+        // Hex Long (this fork's own build): its key comes from the environment (CI secrets); without one, debug's key.
+        create("long") {
+            val store = System.getenv("HEX_LONG_STORE_FILE")?.takeIf { it.isNotBlank() }?.let(::file)
+            if (store != null) {
+                storeFile = store
+                storeType = "pkcs12"
+                storePassword = System.getenv("HEX_LONG_STORE_PASSWORD")
+                keyAlias = System.getenv("HEX_LONG_KEY_ALIAS")
+                keyPassword = System.getenv("HEX_LONG_KEY_PASSWORD")
+            } else initWith(getByName("debug"))
+        }
         create("preview") {
             storeFile = previewKey.getProperty("storeFile")?.let { previewProperties.parentFile.resolve(it) }
             storePassword = previewKey.getProperty("storePassword")
@@ -154,7 +165,17 @@ android {
             resValue("string", "update_channel", previewChannel)
             buildConfigField("boolean", "DIAGNOSTICS", "true")
         }
+        // Hex Long: the release build with dictations up to 10 minutes, beside the Play app and Hex Preview, with no
+        // updater (src/play's empty one) and its own name (src/long).
+        create("long") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".long"
+            versionNameSuffix = "-long"
+            signingConfig = signingConfigs.getByName("long")
+            matchingFallbacks += "release"
+        }
     }
+    sourceSets["long"].java.srcDir("src/play/java")
     sourceSets["debug"].java.srcDir("src/play/java")
     sourceSets["release"].java.srcDir("src/play/java")
     // Labs › Diagnostics' speed-test clip ships only where the page does.
@@ -218,7 +239,7 @@ tasks.named("preBuild").configure { dependsOn(prepareSpeechModel, prepareDictati
 // Every native library the APK ships, Hex's own and AndroidX's prebuilt ones, gets the check Hex's get when they are built
 // (src/main/cpp/check-imports.cmake): no call that starts, replaces or traces a process or loads a shared object, and
 // nothing exported but JNI entry points.
-tasks.matching { it.name.matches(Regex("merge(Debug|Release|Preview)NativeLibs")) }.configureEach {
+tasks.matching { it.name.matches(Regex("merge(Debug|Release|Preview|Long)NativeLibs")) }.configureEach {
     val script = file("src/main/cpp/check-imports.cmake")
     val cmake = android.sdkDirectory.resolve("cmake/3.22.1/bin/cmake")
     val nm = android.ndkDirectory.resolve("toolchains/llvm/prebuilt").listFiles().orEmpty().map { it.resolve("bin/llvm-nm") }

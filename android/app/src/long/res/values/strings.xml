@@ -1,0 +1,4 @@
+<resources>
+    <!-- Hex Long: this fork's build, named apart from Hex and Hex Preview in the keyboard list. -->
+    <string name="app_name" translatable="false">Hex Long</string>
+</resources>
